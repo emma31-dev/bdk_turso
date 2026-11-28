@@ -16,6 +16,10 @@ Notable changes to `bdk_turso` are documented here. Released versions are linked
 - **Breaking:** Removed `Error::ConflictingOptions`, which only reported combinations of the removed builders.
 - **Dependency refresh.** Updated `bdk_wallet`, `bdk_chain`, `rand`, `toml`, and Turso to their latest stable releases. These updates do not change the public API, and the MSRV remains Rust 1.88.0.
 
+### Fixed
+
+- **Immutable wallet network.** `Store::write_network` and `Store::write_changeset` no longer overwrite a persisted network with a different one. The mismatch returns `Error::NetworkMismatch { stored, attempted }` before the transaction commits and leaves the database unchanged. Writing the same network remains idempotent, and switching networks requires a new database.
+
 ### Security
 
 - **`time` vulnerability fixed.** `time` now resolves to 0.3.55, closing RUSTSEC-2026-0009 (`CVE-2026-25727`), a denial-of-service when parsing RFC 2822 timestamps.

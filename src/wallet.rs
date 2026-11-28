@@ -21,6 +21,10 @@ impl Store {
     /// Network, descriptors, local-chain blocks, transaction-graph data, keychain scripts, and
     /// locked outpoints are committed together. Run [`Store::migrate`] first, or initialize the
     /// store through the async wallet persister, which migrates automatically.
+    ///
+    /// The wallet network cannot change after it is first persisted. If [`ChangeSet::network`]
+    /// differs from the stored network, the write is rejected with [`Error::NetworkMismatch`]
+    /// before the transaction commits. To switch networks, use a new database.
     pub async fn write_changeset(&self, changeset: &ChangeSet) -> Result<(), Error> {
         let mut conn = self.connect().await?;
         let txn = conn.transaction().await?;
@@ -49,7 +53,12 @@ impl Store {
         Ok(())
     }
 
-    /// Persist the wallet network, replacing any previously stored value.
+    /// Persist the wallet network, if none is stored yet.
+    ///
+    /// The first write inserts the network. Writing the same network again is idempotent, but a
+    /// different network is rejected with [`Error::NetworkMismatch`] and leaves the stored value
+    /// unchanged. A wallet's network is immutable after it is first persisted; to switch networks,
+    /// use a new database.
     ///
     /// This method opens and commits its own transaction; use wallet changeset persistence when
     /// several state components must be written atomically.
@@ -67,8 +76,18 @@ impl Store {
         conn: &DatabaseTransaction<'_>,
         network: Network,
     ) -> Result<(), Error> {
+        if let Some(stored) = Self::read_network_in_transaction(conn).await? {
+            if stored != network {
+                return Err(Error::NetworkMismatch {
+                    stored,
+                    attempted: network,
+                });
+            }
+            return Ok(());
+        }
+
         conn.execute(
-            "INSERT INTO network(id, network) VALUES(0, ?1) ON CONFLICT(id) DO UPDATE SET network = ?1",
+            "INSERT INTO network(id, network) VALUES(0, ?1)",
             [network.to_string()],
         )
         .await?;
@@ -343,15 +362,69 @@ mod test {
         store.migrate().await?;
 
         store.write_network(Network::Bitcoin).await?;
-        store.write_network(Network::Signet).await?;
+        let err = store
+            .write_network(Network::Signet)
+            .await
+            .expect_err("changing the stored network must fail");
 
+        assert!(matches!(
+            err,
+            Error::NetworkMismatch {
+                stored: Network::Bitcoin,
+                attempted: Network::Signet,
+            }
+        ));
+        assert_eq!(store.read_network().await?, Some(Network::Bitcoin));
+        assert_eq!(network_row_count(&store).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writing_the_same_network_is_idempotent() -> anyhow::Result<()> {
+        let store = Store::new_memory().await?;
+        store.migrate().await?;
+
+        store.write_network(Network::Bitcoin).await?;
+        store.write_network(Network::Bitcoin).await?;
+        store.write_network(Network::Bitcoin).await?;
+
+        assert_eq!(store.read_network().await?, Some(Network::Bitcoin));
+        assert_eq!(network_row_count(&store).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changeset_write_rejects_network_mismatch() -> anyhow::Result<()> {
+        let store = Store::new_memory().await?;
+        store.migrate().await?;
+
+        store.write_network(Network::Bitcoin).await?;
+        let changeset = ChangeSet {
+            network: Some(Network::Signet),
+            ..Default::default()
+        };
+        let err = store
+            .write_changeset(&changeset)
+            .await
+            .expect_err("a changeset that changes the network must fail");
+
+        assert!(matches!(
+            err,
+            Error::NetworkMismatch {
+                stored: Network::Bitcoin,
+                attempted: Network::Signet,
+            }
+        ));
+        assert_eq!(store.read_network().await?, Some(Network::Bitcoin));
+        assert_eq!(network_row_count(&store).await?, 1);
+        Ok(())
+    }
+
+    async fn network_row_count(store: &Store) -> anyhow::Result<i64> {
         let conn = store.connect().await?;
         let mut rows = conn.query("SELECT COUNT(*) FROM network", ()).await?;
         let row = rows.next().await?.expect("expected count row");
-        let count: i64 = row.get(0)?;
-        assert_eq!(count, 1, "network table should have at most 1 row");
-        assert_eq!(store.read_network().await?, Some(Network::Signet));
-        Ok(())
+        Ok(row.get(0)?)
     }
 
     #[cfg(feature = "blocking")]

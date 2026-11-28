@@ -3,7 +3,7 @@ use core::num::TryFromIntError;
 
 use bdk_chain::bitcoin;
 use bdk_chain::miniscript;
-use bitcoin::{consensus, hex::error::HexToArrayError, network::ParseNetworkError};
+use bitcoin::{Network, consensus, hex::error::HexToArrayError, network::ParseNetworkError};
 
 /// Errors returned while encoding, decoding, parsing, or accessing persisted wallet data.
 #[derive(Debug)]
@@ -24,6 +24,16 @@ pub enum Error {
     PsbtRequiresEncryption,
     /// The stored network name could not be parsed as a Bitcoin network.
     ParseNetwork(ParseNetworkError),
+    /// A write attempted to change the persisted wallet network.
+    ///
+    /// A wallet's network is immutable after it is first persisted. To use a different network,
+    /// create a new database.
+    NetworkMismatch {
+        /// The network already stored in the database.
+        stored: Network,
+        /// The network supplied by the caller.
+        attempted: Network,
+    },
     /// A store-to-store transfer could not safely copy the source schema or data.
     Migration(String),
     /// The blocking persister could not build its Tokio runtime.
@@ -61,6 +71,10 @@ impl fmt::Display for Error {
                 "PSBT persistence requires a database opened with local at-rest encryption"
             ),
             Self::ParseNetwork(e) => write!(f, "Network Parse Error: {e}"),
+            Self::NetworkMismatch { stored, attempted } => write!(
+                f,
+                "Network Mismatch Error: stored network is {stored}, cannot change it to {attempted}"
+            ),
             #[cfg(feature = "remote")]
             Self::UnsupportedOption(message) => write!(f, "Unsupported Option Error: {message}"),
             Self::Migration(message) => write!(f, "Migration error: {message}"),
