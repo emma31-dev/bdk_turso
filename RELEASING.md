@@ -48,7 +48,7 @@ gh secret set CARGO_REGISTRY_TOKEN
    cargo publish --dry-run --locked
    ```
 
-   Confirm that `cargo package --list` includes `README.md`, `migrations/*.sql`, and the examples. The crate reads migrations with `include_str!`, so a missing file breaks downstream builds. `cargo deny check` must pass with no unexpired exceptions beyond the ones reviewed for this release, and `cargo tree -d` must not show a new duplicate version that needs review. Install the gate with `cargo install cargo-deny --locked` if it is not already available.
+   Confirm that `cargo package --list` includes both `README.md` and `README.crate.md` (the detailed readme selected by `Cargo.toml`), `migrations/*.sql`, and the examples. The crate reads migrations with `include_str!`, so a missing file breaks downstream builds. `cargo deny check` must pass with no unexpired exceptions beyond the ones reviewed for this release, and `cargo tree -d` must not show a new duplicate version that needs review. Install the gate with `cargo install cargo-deny --locked` if it is not already available.
 5. **Review the dependency security posture.** Confirm that `time` (and every other crate in the shipped graph) resolves to a patched version, that each `deny.toml` exception is still justified and unexpired, and that `SECURITY.md` still describes the current response process. Record any new residual risk in the release notes.
 6. **Commit and push** the version bump, changelog, and any release notes. Wait for CI to pass on `main`.
 7. **Tag the release** from the commit that passed CI:
