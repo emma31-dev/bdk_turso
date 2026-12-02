@@ -12,7 +12,9 @@ use bdk_chain::{
     miniscript::descriptor::{Descriptor, DescriptorPublicKey},
     tx_graph,
 };
-use bdk_turso::{EncryptionOpts, Options, Store, TransactionBehavior, generate_encryption_opts};
+use bdk_turso::{
+    EncryptionOpts, Error, Options, Store, TransactionBehavior, generate_encryption_opts,
+};
 use bdk_wallet::{ChangeSet, KeychainKind, Wallet, locked_outpoints};
 
 const EXTERNAL_DESCRIPTOR: &str = "wpkh([41f2aed0/84h/1h/0h]tpubDDFSdQWw75hk1ewbwnNpPp5DvXFRKt68ioPoyJDY752cNHKkFxPWqkqCyCf4hxrEfpuxh46QisehL3m8Bi6MsAv394QVLopwbtfvryFQNUH/0/*)#g0w0ymmw";
@@ -859,6 +861,39 @@ async fn migrate_to_source_wins_on_conflict() -> anyhow::Result<()> {
             .and_then(|cache| cache.get(&0)),
         Some(&ScriptBuf::from_bytes(vec![0x51, 26])),
         "source cached script should win over the destination value"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_to_rejects_network_mismatch() -> anyhow::Result<()> {
+    let source = Store::new_memory().await?;
+    source.migrate().await?;
+    let mut source_changeset = full_changeset(28);
+    source_changeset.network = Some(Network::Bitcoin);
+    source.write_changeset(&source_changeset).await?;
+
+    let destination = Store::new_memory().await?;
+    destination.migrate().await?;
+    let destination_changeset = full_changeset(29);
+    destination.write_changeset(&destination_changeset).await?;
+
+    let error = source
+        .migrate_to(&destination)
+        .await
+        .expect_err("migration between different wallet networks must fail");
+
+    assert!(matches!(
+        error,
+        Error::NetworkMismatch {
+            stored: Network::Signet,
+            attempted: Network::Bitcoin,
+        }
+    ));
+    assert_eq!(
+        destination.read_changeset().await?,
+        destination_changeset,
+        "a rejected migration must leave the destination unchanged"
     );
     Ok(())
 }

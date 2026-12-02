@@ -834,7 +834,8 @@ impl Store {
     /// rows on key conflicts, while destination-only rows and tables remain. Indexes are copied
     /// after rows are transferred; an index that already exists in the destination must have the
     /// same definition. The destination is expected to be empty, though merging into an existing
-    /// store is supported. The transfer is atomic on the destination; the source is unchanged.
+    /// store is supported. A migration is rejected if both stores have different persisted wallet
+    /// networks. The transfer is atomic on the destination; the source is unchanged.
     /// Feature-gated tables are discovered from the database itself, so this also works when the
     /// stores were opened with different features or wrapped with [`Store::from_database`].
     /// Internal SQLite and Turso tables are not copied. Both the source and destination are read
@@ -933,6 +934,26 @@ impl Store {
                 .map(|(name, _, _, _, _)| Self::quote_identifier(name))
                 .collect::<Vec<_>>();
             let select_sql = format!("SELECT {} FROM {quoted_table}", quoted_columns.join(", "));
+            let network_column = table
+                .eq_ignore_ascii_case("network")
+                .then(|| {
+                    columns
+                        .iter()
+                        .position(|(name, _, _, _, _)| name.eq_ignore_ascii_case("network"))
+                })
+                .flatten();
+            let destination_network =
+                if network_column.is_some() && destination_names.contains("network") {
+                    let mut rows = destination_txn
+                        .query("SELECT network FROM network LIMIT 1", ())
+                        .await?;
+                    match rows.next().await? {
+                        Some(row) => Some(row.get::<String>(0)?.parse::<bitcoin::Network>()?),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
             let insert_sql = format!(
                 "INSERT OR REPLACE INTO {quoted_table} ({}) VALUES ({})",
                 quoted_columns.join(", "),
@@ -943,6 +964,12 @@ impl Store {
             );
             let mut rows = source_txn.query(select_sql, ()).await?;
             while let Some(row) = rows.next().await? {
+                if let (Some(stored), Some(column)) = (destination_network, network_column) {
+                    let attempted = row.get::<String>(column)?.parse::<bitcoin::Network>()?;
+                    if stored != attempted {
+                        return Err(Error::NetworkMismatch { stored, attempted });
+                    }
+                }
                 let values = (0..columns.len())
                     .map(|index| row.get_value(index))
                     .collect::<turso::Result<Vec<_>>>()?;
