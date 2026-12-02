@@ -8,7 +8,7 @@ use bdk_chain::miniscript;
 use bdk_wallet::{AsyncWalletPersister, ChangeSet, KeychainKind, locked_outpoints};
 use bitcoin::{Network, OutPoint};
 use miniscript::descriptor::{Descriptor, DescriptorPublicKey};
-use turso::transaction::Transaction as DatabaseTransaction;
+use turso::transaction::{Transaction as DatabaseTransaction, TransactionBehavior};
 
 #[cfg(feature = "blocking")]
 use bdk_wallet::WalletPersister;
@@ -27,6 +27,9 @@ impl Store {
     /// before the transaction commits. To switch networks, use a new database.
     pub async fn write_changeset(&self, changeset: &ChangeSet) -> Result<(), Error> {
         let mut conn = self.connect().await?;
+        if changeset.network.is_some() {
+            conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        }
         let txn = conn.transaction().await?;
 
         if let Some(network) = changeset.network {
@@ -64,6 +67,7 @@ impl Store {
     /// several state components must be written atomically.
     pub async fn write_network(&self, network: Network) -> Result<(), Error> {
         let mut conn = self.connect().await?;
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         let txn = conn.transaction().await?;
         Self::write_network_in_transaction(&txn, network).await?;
         txn.commit().await?;
@@ -391,6 +395,59 @@ mod test {
         assert_eq!(store.read_network().await?, Some(Network::Bitcoin));
         assert_eq!(network_row_count(&store).await?, 1);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_network_writes_are_serialized() -> anyhow::Result<()> {
+        let same_network_store = concurrent_store().await?;
+        let (first, second) = tokio::join!(
+            same_network_store.write_network(Network::Bitcoin),
+            same_network_store.write_network(Network::Bitcoin),
+        );
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        assert_eq!(
+            same_network_store.read_network().await?,
+            Some(Network::Bitcoin)
+        );
+        assert_eq!(network_row_count(&same_network_store).await?, 1);
+
+        let different_network_store = concurrent_store().await?;
+
+        let bitcoin_changeset = ChangeSet {
+            network: Some(Network::Bitcoin),
+            ..Default::default()
+        };
+        let signet_changeset = ChangeSet {
+            network: Some(Network::Signet),
+            ..Default::default()
+        };
+        let (first, second) = tokio::join!(
+            different_network_store.write_changeset(&bitcoin_changeset),
+            different_network_store.write_changeset(&signet_changeset),
+        );
+        let stored = different_network_store
+            .read_network()
+            .await?
+            .expect("network must be stored");
+
+        assert!(matches!(
+            (first, second),
+            (Ok(()), Err(Error::NetworkMismatch { .. }))
+                | (Err(Error::NetworkMismatch { .. }), Ok(()))
+        ));
+        assert!(matches!(stored, Network::Bitcoin | Network::Signet));
+        assert_eq!(network_row_count(&different_network_store).await?, 1);
+        Ok(())
+    }
+
+    async fn concurrent_store() -> anyhow::Result<Store> {
+        let store = Store::new_memory_with_options(
+            crate::Options::new().with_transaction_behavior(TransactionBehavior::Concurrent),
+        )
+        .await?;
+        store.migrate().await?;
+        Ok(store)
     }
 
     #[tokio::test]
