@@ -15,6 +15,7 @@ Notable changes to `bdk_turso` are documented here. Released versions are linked
 - **Breaking: smaller `Options`.** Removed the builders that changed raw Turso behavior instead of how `bdk_turso` stores wallet data: `with_index_method`, `with_vacuum`, `with_attach`, `with_generated_columns`, `with_without_rowid`, `with_multiprocess_wal`, and `with_mvcc_passive_checkpoint`. If an application needs those Turso capabilities, open the database directly or run the corresponding SQL. Transaction behavior now enables the required engine flags automatically.
 - **Breaking:** Removed `Error::ConflictingOptions`, which only reported combinations of the removed builders.
 - **Dependency refresh.** Updated `bdk_wallet`, `bdk_chain`, `rand`, `toml`, and Turso to their latest stable releases. These updates do not change the public API, and the MSRV remains Rust 1.88.0.
+- **Documentation split.** The GitHub `README.md` is now a concise landing page with installation, a quick start, and links to the full reference. The detailed guide moved to `README.crate.md`, which remains the readme selected by `Cargo.toml` for crates.io and docs.rs.
 
 ### Security
 

@@ -75,6 +75,7 @@ jobs:
           cargo package --list --locked > "$RUNNER_TEMP/package-files.txt"
           for path in \
             README.md \
+            README.crate.md \
             migrations/0001_default_schema.up.sql \
             migrations/0002_wallet_schema.up.sql \
             migrations/0003_psbt.up.sql \
