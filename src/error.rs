@@ -24,7 +24,7 @@ pub enum Error {
     PsbtRequiresEncryption,
     /// The stored network name could not be parsed as a Bitcoin network.
     ParseNetwork(ParseNetworkError),
-    /// A write attempted to change the persisted wallet network.
+    /// A write or migration attempted to change the persisted wallet network.
     ///
     /// A wallet's network is immutable after it is first persisted. To use a different network,
     /// create a new database.
@@ -112,3 +112,21 @@ impl_error_from!(miniscript::Error, Miniscript);
 impl_error_from!(bitcoin::psbt::Error, Psbt);
 impl_error_from!(ParseNetworkError, ParseNetwork);
 impl_error_from!(turso::Error, Turso);
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn network_mismatch_display_names_both_networks() {
+        let error = Error::NetworkMismatch {
+            stored: Network::Bitcoin,
+            attempted: Network::Signet,
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "Network Mismatch Error: stored network is bitcoin, cannot change it to signet"
+        );
+    }
+}

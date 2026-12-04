@@ -897,3 +897,41 @@ async fn migrate_to_rejects_network_mismatch() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn migrate_to_migrated_but_empty_destination_inserts_network() -> anyhow::Result<()> {
+    let source = Store::new_memory().await?;
+    source.migrate().await?;
+    source.write_network(Network::Signet).await?;
+
+    let destination = Store::new_memory().await?;
+    destination.migrate().await?;
+    assert_eq!(
+        destination.read_network().await?,
+        None,
+        "the destination network table must start empty"
+    );
+
+    source.migrate_to(&destination).await?;
+
+    assert_eq!(destination.read_network().await?, Some(Network::Signet));
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_to_accepts_concurrent_destination() -> anyhow::Result<()> {
+    let source = Store::new_memory().await?;
+    source.migrate().await?;
+    source.write_network(Network::Signet).await?;
+
+    let destination = Store::new_memory_with_options(
+        Options::new().with_transaction_behavior(TransactionBehavior::Concurrent),
+    )
+    .await?;
+    destination.migrate().await?;
+
+    source.migrate_to(&destination).await?;
+
+    assert_eq!(destination.read_network().await?, Some(Network::Signet));
+    Ok(())
+}

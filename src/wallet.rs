@@ -25,10 +25,16 @@ impl Store {
     /// The wallet network cannot change after it is first persisted. If [`ChangeSet::network`]
     /// differs from the stored network, the write is rejected with [`Error::NetworkMismatch`]
     /// before the transaction commits. To switch networks, use a new database.
+    ///
+    /// When the changeset carries a network, the transaction uses at least
+    /// [`TransactionBehavior::Immediate`] so concurrent first-time writes cannot both observe an
+    /// empty network table. A configured [`TransactionBehavior::Exclusive`] is preserved.
     pub async fn write_changeset(&self, changeset: &ChangeSet) -> Result<(), Error> {
         let mut conn = self.connect().await?;
         if changeset.network.is_some() {
-            conn.set_transaction_behavior(TransactionBehavior::Immediate);
+            conn.set_transaction_behavior(Self::network_write_behavior(
+                self.configured_transaction_behavior(),
+            ));
         }
         let txn = conn.transaction().await?;
 
@@ -65,15 +71,35 @@ impl Store {
     ///
     /// This method opens and commits its own transaction; use wallet changeset persistence when
     /// several state components must be written atomically.
+    ///
+    /// The transaction uses at least [`TransactionBehavior::Immediate`] so concurrent first-time
+    /// writes cannot both observe an empty network table. A configured
+    /// [`TransactionBehavior::Exclusive`] is preserved.
     pub async fn write_network(&self, network: Network) -> Result<(), Error> {
         let mut conn = self.connect().await?;
-        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        conn.set_transaction_behavior(Self::network_write_behavior(
+            self.configured_transaction_behavior(),
+        ));
         let txn = conn.transaction().await?;
         Self::write_network_in_transaction(&txn, network).await?;
         txn.commit().await?;
         drop(conn);
         self.push().await?;
         Ok(())
+    }
+
+    /// Choose the transaction behavior for a network write.
+    ///
+    /// `Deferred` and `Concurrent` do not hold the write lock when the transaction starts, which
+    /// lets two first-time writers read an empty network table and then race on the insert. Both
+    /// are upgraded to `Immediate`. `Exclusive` already holds a stronger lock and is preserved.
+    fn network_write_behavior(configured: TransactionBehavior) -> TransactionBehavior {
+        match configured {
+            TransactionBehavior::Deferred | TransactionBehavior::Concurrent => {
+                TransactionBehavior::Immediate
+            }
+            behavior => behavior,
+        }
     }
 
     async fn write_network_in_transaction(
@@ -397,22 +423,58 @@ mod test {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn concurrent_network_writes_are_serialized() -> anyhow::Result<()> {
-        let same_network_store = concurrent_store().await?;
-        let (first, second) = tokio::join!(
-            same_network_store.write_network(Network::Bitcoin),
-            same_network_store.write_network(Network::Bitcoin),
-        );
-        assert!(first.is_ok());
-        assert!(second.is_ok());
-        assert_eq!(
-            same_network_store.read_network().await?,
-            Some(Network::Bitcoin)
-        );
-        assert_eq!(network_row_count(&same_network_store).await?, 1);
+    #[test]
+    fn network_writes_upgrade_deferred_and_concurrent_only() {
+        assert!(matches!(
+            Store::network_write_behavior(TransactionBehavior::Deferred),
+            TransactionBehavior::Immediate
+        ));
+        assert!(matches!(
+            Store::network_write_behavior(TransactionBehavior::Concurrent),
+            TransactionBehavior::Immediate
+        ));
+        assert!(matches!(
+            Store::network_write_behavior(TransactionBehavior::Immediate),
+            TransactionBehavior::Immediate
+        ));
+        assert!(matches!(
+            Store::network_write_behavior(TransactionBehavior::Exclusive),
+            TransactionBehavior::Exclusive
+        ));
+    }
 
-        let different_network_store = concurrent_store().await?;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_first_network_writes_are_serialized() -> anyhow::Result<()> {
+        let (store, mut blocker_conn) = blocked_concurrent_store().await?;
+        let blocker_txn = blocker_conn.transaction().await?;
+
+        let first = tokio::spawn({
+            let store = store.clone();
+            async move { store.write_network(Network::Bitcoin).await }
+        });
+        let second = tokio::spawn({
+            let store = store.clone();
+            async move { store.write_network(Network::Bitcoin).await }
+        });
+
+        // Both writers have started and are waiting for the blocker's write lock, so on the old
+        // deferred behavior they both read an empty network table. Releasing the lock lets them
+        // race; only an immediate transaction serializes the read and the insert.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        blocker_txn.commit().await?;
+        drop(blocker_conn);
+
+        first.await??;
+        second.await??;
+        assert_eq!(store.read_network().await?, Some(Network::Bitcoin));
+        assert_eq!(network_row_count(&store).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_different_network_writes_store_exactly_one() -> anyhow::Result<()> {
+        let (store, mut blocker_conn) = blocked_concurrent_store().await?;
+        let blocker_txn = blocker_conn.transaction().await?;
 
         let bitcoin_changeset = ChangeSet {
             network: Some(Network::Bitcoin),
@@ -422,32 +484,63 @@ mod test {
             network: Some(Network::Signet),
             ..Default::default()
         };
-        let (first, second) = tokio::join!(
-            different_network_store.write_changeset(&bitcoin_changeset),
-            different_network_store.write_changeset(&signet_changeset),
-        );
-        let stored = different_network_store
-            .read_network()
-            .await?
-            .expect("network must be stored");
+        let first = tokio::spawn({
+            let store = store.clone();
+            async move { store.write_changeset(&bitcoin_changeset).await }
+        });
+        let second = tokio::spawn({
+            let store = store.clone();
+            async move { store.write_changeset(&signet_changeset).await }
+        });
 
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        blocker_txn.commit().await?;
+        drop(blocker_conn);
+
+        let first = first.await?;
+        let second = second.await?;
+        assert!(
+            matches!(
+                (&first, &second),
+                (Ok(()), Err(Error::NetworkMismatch { .. }))
+                    | (Err(Error::NetworkMismatch { .. }), Ok(()))
+            ),
+            "expected one successful write and one mismatch, got {first:?} and {second:?}"
+        );
         assert!(matches!(
-            (first, second),
-            (Ok(()), Err(Error::NetworkMismatch { .. }))
-                | (Err(Error::NetworkMismatch { .. }), Ok(()))
+            store.read_network().await?,
+            Some(Network::Bitcoin | Network::Signet)
         ));
-        assert!(matches!(stored, Network::Bitcoin | Network::Signet));
-        assert_eq!(network_row_count(&different_network_store).await?, 1);
+        assert_eq!(network_row_count(&store).await?, 1);
         Ok(())
     }
 
-    async fn concurrent_store() -> anyhow::Result<Store> {
-        let store = Store::new_memory_with_options(
+    /// Open a file-backed concurrent store and a connection that holds its write lock.
+    ///
+    /// The blocker keeps both writers from inserting until the test releases it, which makes the
+    /// read-before-insert interleaving deterministic instead of timing-dependent.
+    async fn blocked_concurrent_store() -> anyhow::Result<(Store, turso::Connection)> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("network-race.db");
+        let path = path
+            .to_str()
+            .expect("temporary path is valid UTF-8")
+            .to_owned();
+        // The store keeps the file open, so retain the directory until the test ends.
+        std::mem::forget(dir);
+
+        let store = Store::new_with_options(
+            &path,
             crate::Options::new().with_transaction_behavior(TransactionBehavior::Concurrent),
         )
         .await?;
         store.migrate().await?;
-        Ok(store)
+
+        // Use the same database handle so the file is not reopened with a different journal mode,
+        // then take the write lock on a separate connection.
+        let mut blocker_conn = store.connect().await?;
+        blocker_conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        Ok((store, blocker_conn))
     }
 
     #[tokio::test]

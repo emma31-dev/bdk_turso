@@ -18,7 +18,7 @@ Notable changes to `bdk_turso` are documented here. Released versions are linked
 
 ### Fixed
 
-- **Immutable wallet network.** `Store::write_network` and `Store::write_changeset` no longer overwrite a persisted network with a different one. The mismatch returns `Error::NetworkMismatch { stored, attempted }` before the transaction commits and leaves the database unchanged. Writing the same network remains idempotent, and switching networks requires a new database.
+- **Immutable wallet network.** `Store::write_network`, `Store::write_changeset`, and `Store::migrate_to` no longer overwrite or silently replace a persisted network with a different one. A mismatch returns `Error::NetworkMismatch { stored, attempted }` before the transaction commits and leaves the database unchanged. Writing the same network remains idempotent, concurrent first-time network writes are serialized with an immediate transaction, and switching networks requires a new database.
 
 ### Security
 

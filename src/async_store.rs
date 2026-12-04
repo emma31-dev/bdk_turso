@@ -139,11 +139,17 @@ impl Options {
     ///
     /// Selecting `Concurrent` switches a local database to MVCC journal mode when the store is
     /// opened and enables Turso's MVCC passive-checkpoint behavior. Turso rejects DDL inside
-    /// `BEGIN CONCURRENT`, so [`Store::migrate`] and [`Store::migrate_to`] still use a
-    /// `Deferred` transaction for schema changes. `Concurrent` is rejected by remote sync stores.
+    /// `BEGIN CONCURRENT`, so [`Store::migrate`] uses a `Deferred` transaction and
+    /// [`Store::migrate_to`] uses `Deferred` for the source and `Immediate` for the destination.
+    /// `Concurrent` is rejected by remote sync stores.
     /// The other behaviors enable Turso's multi-process WAL coordinator for file-backed local
     /// databases, so several operating-system processes can share the same database file. The
     /// crate's read and write queries otherwise run under the selected behavior.
+    ///
+    /// Network writes are the exception: [`Store::write_network`] and network-bearing
+    /// [`Store::write_changeset`] calls upgrade `Deferred` and `Concurrent` to `Immediate` so the
+    /// network check and insert happen under the write lock. A configured `Exclusive` behavior is
+    /// preserved.
     pub fn with_transaction_behavior(mut self, behavior: TransactionBehavior) -> Self {
         self.transaction_behavior = Some(behavior);
         self
@@ -628,7 +634,7 @@ impl Store {
             .await
     }
 
-    fn configured_transaction_behavior(&self) -> TransactionBehavior {
+    pub(crate) fn configured_transaction_behavior(&self) -> TransactionBehavior {
         self.options
             .as_ref()
             .and_then(|options| options.transaction_behavior)
@@ -843,14 +849,17 @@ impl Store {
     /// pushed after the local transaction commits; a failed remote push may leave the destination's
     /// local cache updated.
     ///
-    /// Both connections use a `Deferred` transaction behavior, because Turso rejects DDL inside
-    /// `BEGIN CONCURRENT` and this method creates tables and indexes on the destination.
+    /// Both connections use a transaction behavior that supports DDL. The source is read-only and
+    /// uses `Deferred`; the destination uses `Immediate` so the network check and the copied rows
+    /// run under the write lock, which prevents a concurrent writer from changing the destination
+    /// between the check and the insert. Turso rejects DDL inside `BEGIN CONCURRENT`, so
+    /// `Immediate` is used instead.
     pub async fn migrate_to(&self, destination: &Store) -> Result<(), Error> {
         let mut source_conn = self
             .connect_with_behavior(TransactionBehavior::Deferred)
             .await?;
         let mut destination_conn = destination
-            .connect_with_behavior(TransactionBehavior::Deferred)
+            .connect_with_behavior(TransactionBehavior::Immediate)
             .await?;
         let (source_tables, source_columns, source_indexes) = {
             let source_txn = source_conn.transaction().await?;
@@ -892,6 +901,23 @@ impl Store {
 
         let source_txn = source_conn.transaction().await?;
         let destination_txn = destination_conn.transaction().await?;
+        let source_network_column = source_columns.get("network").and_then(|columns| {
+            columns
+                .iter()
+                .position(|(name, _, _, _, _)| name.eq_ignore_ascii_case("network"))
+        });
+        let destination_network =
+            if source_network_column.is_some() && destination_names.contains("network") {
+                let mut rows = destination_txn
+                    .query("SELECT network FROM network LIMIT 1", ())
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Some(row.get::<String>(0)?.parse::<bitcoin::Network>()?),
+                    None => None,
+                }
+            } else {
+                None
+            };
         for (table, create_sql) in source_tables {
             if create_sql
                 .trim_start()
@@ -942,18 +968,6 @@ impl Store {
                         .position(|(name, _, _, _, _)| name.eq_ignore_ascii_case("network"))
                 })
                 .flatten();
-            let destination_network =
-                if network_column.is_some() && destination_names.contains("network") {
-                    let mut rows = destination_txn
-                        .query("SELECT network FROM network LIMIT 1", ())
-                        .await?;
-                    match rows.next().await? {
-                        Some(row) => Some(row.get::<String>(0)?.parse::<bitcoin::Network>()?),
-                        None => None,
-                    }
-                } else {
-                    None
-                };
             let insert_sql = format!(
                 "INSERT OR REPLACE INTO {quoted_table} ({}) VALUES ({})",
                 quoted_columns.join(", "),
