@@ -17,6 +17,10 @@ Notable changes to `bdk_turso` are documented here. Released versions are linked
 - **Dependency refresh.** Updated `bdk_wallet`, `bdk_chain`, `rand`, `toml`, and Turso to their latest stable releases. These updates do not change the public API, and the MSRV remains Rust 1.88.0.
 - **Documentation split.** The GitHub `README.md` is now a concise landing page with installation, a quick start, and links to the full reference. The detailed guide moved to `README.crate.md`, which remains the readme selected by `Cargo.toml` for crates.io and docs.rs.
 
+### Fixed
+
+- **Immutable wallet network.** `Store::write_network`, `Store::write_changeset`, and `Store::migrate_to` no longer overwrite or silently replace a persisted network with a different one. A mismatch returns `Error::NetworkMismatch { stored, attempted }` before the transaction commits and leaves the database unchanged. Writing the same network remains idempotent, concurrent first-time network writes are serialized with an immediate transaction, and switching networks requires a new database.
+
 ### Security
 
 - **`time` vulnerability fixed.** `time` now resolves to 0.3.55, closing RUSTSEC-2026-0009 (`CVE-2026-25727`), a denial-of-service when parsing RFC 2822 timestamps.

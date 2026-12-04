@@ -139,11 +139,17 @@ impl Options {
     ///
     /// Selecting `Concurrent` switches a local database to MVCC journal mode when the store is
     /// opened and enables Turso's MVCC passive-checkpoint behavior. Turso rejects DDL inside
-    /// `BEGIN CONCURRENT`, so [`Store::migrate`] and [`Store::migrate_to`] still use a
-    /// `Deferred` transaction for schema changes. `Concurrent` is rejected by remote sync stores.
+    /// `BEGIN CONCURRENT`, so [`Store::migrate`] uses a `Deferred` transaction and
+    /// [`Store::migrate_to`] uses `Deferred` for the source and `Immediate` for the destination.
+    /// `Concurrent` is rejected by remote sync stores.
     /// The other behaviors enable Turso's multi-process WAL coordinator for file-backed local
     /// databases, so several operating-system processes can share the same database file. The
     /// crate's read and write queries otherwise run under the selected behavior.
+    ///
+    /// Network writes are the exception: [`Store::write_network`] and network-bearing
+    /// [`Store::write_changeset`] calls upgrade `Deferred` and `Concurrent` to `Immediate` so the
+    /// network check and insert happen under the write lock. A configured `Exclusive` behavior is
+    /// preserved.
     pub fn with_transaction_behavior(mut self, behavior: TransactionBehavior) -> Self {
         self.transaction_behavior = Some(behavior);
         self
@@ -628,7 +634,7 @@ impl Store {
             .await
     }
 
-    fn configured_transaction_behavior(&self) -> TransactionBehavior {
+    pub(crate) fn configured_transaction_behavior(&self) -> TransactionBehavior {
         self.options
             .as_ref()
             .and_then(|options| options.transaction_behavior)
@@ -834,7 +840,8 @@ impl Store {
     /// rows on key conflicts, while destination-only rows and tables remain. Indexes are copied
     /// after rows are transferred; an index that already exists in the destination must have the
     /// same definition. The destination is expected to be empty, though merging into an existing
-    /// store is supported. The transfer is atomic on the destination; the source is unchanged.
+    /// store is supported. A migration is rejected if both stores have different persisted wallet
+    /// networks. The transfer is atomic on the destination; the source is unchanged.
     /// Feature-gated tables are discovered from the database itself, so this also works when the
     /// stores were opened with different features or wrapped with [`Store::from_database`].
     /// Internal SQLite and Turso tables are not copied. Both the source and destination are read
@@ -842,14 +849,17 @@ impl Store {
     /// pushed after the local transaction commits; a failed remote push may leave the destination's
     /// local cache updated.
     ///
-    /// Both connections use a `Deferred` transaction behavior, because Turso rejects DDL inside
-    /// `BEGIN CONCURRENT` and this method creates tables and indexes on the destination.
+    /// Both connections use a transaction behavior that supports DDL. The source is read-only and
+    /// uses `Deferred`; the destination uses `Immediate` so the network check and the copied rows
+    /// run under the write lock, which prevents a concurrent writer from changing the destination
+    /// between the check and the insert. Turso rejects DDL inside `BEGIN CONCURRENT`, so
+    /// `Immediate` is used instead.
     pub async fn migrate_to(&self, destination: &Store) -> Result<(), Error> {
         let mut source_conn = self
             .connect_with_behavior(TransactionBehavior::Deferred)
             .await?;
         let mut destination_conn = destination
-            .connect_with_behavior(TransactionBehavior::Deferred)
+            .connect_with_behavior(TransactionBehavior::Immediate)
             .await?;
         let (source_tables, source_columns, source_indexes) = {
             let source_txn = source_conn.transaction().await?;
@@ -891,6 +901,23 @@ impl Store {
 
         let source_txn = source_conn.transaction().await?;
         let destination_txn = destination_conn.transaction().await?;
+        let source_network_column = source_columns.get("network").and_then(|columns| {
+            columns
+                .iter()
+                .position(|(name, _, _, _, _)| name.eq_ignore_ascii_case("network"))
+        });
+        let destination_network =
+            if source_network_column.is_some() && destination_names.contains("network") {
+                let mut rows = destination_txn
+                    .query("SELECT network FROM network LIMIT 1", ())
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Some(row.get::<String>(0)?.parse::<bitcoin::Network>()?),
+                    None => None,
+                }
+            } else {
+                None
+            };
         for (table, create_sql) in source_tables {
             if create_sql
                 .trim_start()
@@ -933,6 +960,14 @@ impl Store {
                 .map(|(name, _, _, _, _)| Self::quote_identifier(name))
                 .collect::<Vec<_>>();
             let select_sql = format!("SELECT {} FROM {quoted_table}", quoted_columns.join(", "));
+            let network_column = table
+                .eq_ignore_ascii_case("network")
+                .then(|| {
+                    columns
+                        .iter()
+                        .position(|(name, _, _, _, _)| name.eq_ignore_ascii_case("network"))
+                })
+                .flatten();
             let insert_sql = format!(
                 "INSERT OR REPLACE INTO {quoted_table} ({}) VALUES ({})",
                 quoted_columns.join(", "),
@@ -943,6 +978,12 @@ impl Store {
             );
             let mut rows = source_txn.query(select_sql, ()).await?;
             while let Some(row) = rows.next().await? {
+                if let (Some(stored), Some(column)) = (destination_network, network_column) {
+                    let attempted = row.get::<String>(column)?.parse::<bitcoin::Network>()?;
+                    if stored != attempted {
+                        return Err(Error::NetworkMismatch { stored, attempted });
+                    }
+                }
                 let values = (0..columns.len())
                     .map(|index| row.get_value(index))
                     .collect::<turso::Result<Vec<_>>>()?;
