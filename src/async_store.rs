@@ -516,10 +516,11 @@ impl Store {
     ///
     /// This constructor requires the `remote` feature. `local_path` is the on-device cache file,
     /// while `remote_url` and `auth_token` are supplied by the caller. Reads pull remote changes
-    /// before accessing the cache, and committed writes are pushed to Turso Cloud. If a push fails
-    /// after a local commit, the method returns an error but the cache may contain the write; retry
-    /// the same persistence operation to retry its upload. Use a disposable remote database for
-    /// integration testing.
+    /// before accessing the cache. If an upload fails after a local commit, the write returns
+    /// [`Error::RemotePush`] and the change stays in the cache. Call [`Store::push`] to retry
+    /// the upload without reapplying the changeset.
+    ///
+    /// Use a disposable remote database for integration testing.
     ///
     /// # Examples
     ///

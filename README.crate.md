@@ -34,6 +34,7 @@
 - [Remote Turso](#remote-turso)
 - [PSBT persistence](#psbt-persistence)
 - [Persistence conflict behavior](#persistence-conflict-behavior)
+  - [Network immutability](#network-immutability)
 - [Wiping stored data](#wiping-stored-data)
 - [Benchmarks](#benchmarks)
 - [Examples](#examples)
@@ -51,13 +52,13 @@
 
 ### Project status
 
-`bdk_turso` is early-stage and experimental. It currently implements async wallet persistence, and its API may change. `bdk_turso` was built in response to a request for Turso support in bdk_wallet.
+`bdk_turso` is early-stage and experimental. Its API may change. It supports async and blocking wallet persistence, PSBT storage, remote sync, wiping stored data (`wipe`) and migration between stores (`migrate_to`). `bdk_turso` was built in response to a request for Turso support in bdk_wallet.
 
 ### Why Turso?
 
 #### Native async persistence
 
-Turso's async-first design allows `bdk_turso` to implement `AsyncWalletPersister` natively rather than wrapping blocking database operations in `spawn_blocking`. Turso is designed to support concurrent write scaling. Connections wait up to five seconds for a contended write lock before returning an error, matching the default used by SQLite drivers. Reproducible comparisons with `bdk_sqlite` and `bdk_redb` are published in [BENCHMARK.md](https://github.com/emma31-dev/bdk_turso/blob/main/BENCHMARK.md); results are workload- and machine-dependent and do not imply that one backend is best for every use case.
+Turso's async-first design allows `bdk_turso` to implement `AsyncWalletPersister` natively rather than wrapping blocking database operations in `spawn_blocking`. Turso is designed to support concurrent write scaling. By default, connections wait up to five seconds for a contended write lock. Use [`Options::with_busy_timeout`](#busy-timeout) to change the timeout. Reproducible comparisons with `bdk_sqlite` and `bdk_redb` are published in [BENCHMARK.md](https://github.com/emma31-dev/bdk_turso/blob/main/BENCHMARK.md); results are workload- and machine-dependent and do not imply that one backend is best for every use case.
 
 #### SQLite compatibility
 
@@ -188,9 +189,13 @@ Local encryption is not supported for remote sync stores, and Turso Cloud encryp
 | Behavior | What it changes | When to use it | Engine flags |
 | --- | --- | --- | --- |
 | `Deferred` (default) | Starts the transaction on first read or write | General use; avoids taking a write lock until a statement needs it | Multi-process WAL for file-backed local databases |
-| `Immediate` | Acquires the write lock at `BEGIN` | Writes that should fail fast on contention instead of partway through | Multi-process WAL for file-backed local databases |
+| `Immediate` | Acquires the write lock at `BEGIN` | Writes that should acquire the lock before doing any work | Multi-process WAL for file-backed local databases |
 | `Exclusive` | Prevents other connections from reading while the transaction is open | Short operations that must block other readers | Multi-process WAL for file-backed local databases |
 | `Concurrent` | Allows parallel writers with conflicts detected at commit; switches local databases to MVCC journal mode | Multi-writer workloads on local stores | MVCC passive checkpointing |
+
+To enforce [network immutability](#network-immutability), `write_network` and `write_changeset` with a network use `Immediate` in place of `Deferred` or `Concurrent`. This keeps the network check and insert under the same write lock. A configured `Exclusive` stays in effect.
+
+`migrate()` uses `Deferred` for schema changes. `migrate_to()` uses `Deferred` on the source and `Immediate` on the destination.
 
 The four behaviors are mutually exclusive because Turso stores one behavior per connection. Calling `with_transaction_behavior` again replaces the previous value; the last call wins. `Concurrent` is rejected by remote sync stores, which always use multi-process WAL for the local cache. The engine flags in the last column are enabled automatically; they are not separate builders.
 
@@ -247,6 +252,21 @@ With the `remote` feature, `Options` also configures the local sync cache. These
 
 Enable the `remote` feature to connect to Turso Cloud through Turso's local sync engine. The store keeps a local cache at the supplied path, pulls remote changes before reads, and pushes committed writes. An upload can fail after the local commit; the cache retains the change and the persistence operation returns `Error::RemotePush`. Call `store.push().await` to retry uploading pending changes without reapplying the changeset; a failure from this call is also reported as `Error::RemotePush`. The cache is not encrypted by Turso Cloud encryption; configure `Options::with_remote_encryption` for Turso Cloud database encryption and protect the local cache separately.
 
+With the `wallet` and `remote` features enabled, retry only the upload when a wallet write returns `Error::RemotePush`:
+
+```rust,no_run
+# #[cfg(all(feature = "wallet", feature = "remote"))]
+async fn persist(
+    store: &bdk_turso::Store,
+    changeset: &bdk_wallet::ChangeSet,
+) -> Result<(), bdk_turso::Error> {
+    match store.write_changeset(changeset).await {
+        Err(bdk_turso::Error::RemotePush(_)) => store.push().await,
+        result => result,
+    }
+}
+```
+
 The cache lifecycle is explicit. `pull()` refreshes the cache and reports whether remote changes were applied, while `push()` uploads local changes; neither does the other. `checkpoint()` folds and reclaims the cache WAL after large changesets, and `flush_cache()` performs `push()` followed by `checkpoint()` so the cache is fully uploaded and compacted. `cache_stats()` returns a crate-owned `CacheStats` with WAL sizes, last pull and push times, the last applied revision, sync network bytes, and change-data-capture operations. `cache_path()` returns the cache file path. For local stores, `pull()` returns `Ok(false)`, `checkpoint()` and `flush_cache()` are no-ops, and `cache_stats()` and `cache_path()` return `None`.
 
 ```rust,ignore
@@ -288,7 +308,11 @@ This lets an unsigned PSBT survive a restart, be signed later, and be written ba
 
 ## Persistence conflict behavior
 
-`bdk_turso` uses last-write-wins behavior for keyed persistence writes: when an incoming write targets an existing key, its value replaces the stored value rather than being ignored. This applies to component and wallet changeset writes, including a replacement block hash at the same height, and to PSBT writes. Explicit deletion entries remove their rows. This is storage-level behavior, not semantic validation of which value is newer or correct; ordering between independent remote clients follows Turso's sync behavior.
+Except for the [wallet network](#network-immutability), `bdk_turso` uses last-write-wins behavior for keyed persistence writes: when an incoming write targets an existing key, its value replaces the stored value rather than being ignored. This applies to component and wallet changeset writes, including a replacement block hash at the same height, and to PSBT writes. Explicit deletion entries remove their rows. This is storage-level behavior, not semantic validation of which value is newer or correct; ordering between independent remote clients follows Turso's sync behavior.
+
+### Network immutability
+
+The first network write sets the wallet network. Writing the same network again is harmless. If the supplied network differs from the stored one, `write_network` and `write_changeset` return `Error::NetworkMismatch` before committing any changes. `migrate_to` returns the same error if the source and destination contain different networks. Use a separate database for a different network.
 
 ## Wiping stored data
 
