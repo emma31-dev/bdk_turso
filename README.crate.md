@@ -326,13 +326,12 @@ Enable the `psbt` feature to store partially signed transactions. It provides `S
 - `write_psbt()` replaces an existing PSBT for the same txid and returns that txid.
 - `read_psbt()` returns `Ok(None)` when no PSBT is stored for the txid.
 - The complete PSBT is serialized, including signing metadata.
-- PSBT persistence requires local at-rest encryption because PSBTs can contain partial signatures.
+- Local PSBT persistence requires at-rest encryption because PSBTs can contain partial signatures. Remote stores are exempt from this check, but Turso Cloud encryption does not encrypt their local cache; protect the cache separately.
 
-Without encryption, `write_psbt()` and `read_psbt()` return `Error::PsbtRequiresEncryption`. This rejects:
+For local stores, `write_psbt()` and `read_psbt()` return `Error::PsbtRequiresEncryption` unless the store was opened with `Options::with_encryption`. This rejects:
 
-- stores opened without `Options::with_encryption`;
+- stores opened without local at-rest encryption;
 - stores wrapped with `Store::from_database`, whose opening options are unknown;
-- remote stores, whose local cache is not encrypted.
 
 ```rust,ignore
 use bdk_turso::Store;
