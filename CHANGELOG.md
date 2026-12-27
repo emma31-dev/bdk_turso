@@ -4,6 +4,8 @@ Notable changes to `bdk_turso` are documented here. Released versions are linked
 
 ## [Unreleased]
 
+## [0.4.0](https://crates.io/crates/bdk_turso/0.4.0) - 2026-12-27
+
 ### Added
 
 - **Atomic store wipe.** `Store::wipe()` deletes all rows from the tables managed by the crate in one transaction, including feature-gated tables that exist in the database. It works for local and remote stores, keeps the schema and options usable, and succeeds as a no-op on an unmigrated store. The documentation notes that this is a logical wipe, not a secure erase.
@@ -25,6 +27,12 @@ Notable changes to `bdk_turso` are documented here. Released versions are linked
 
 - **`time` vulnerability fixed.** `time` now resolves to 0.3.55, closing RUSTSEC-2026-0009 (`CVE-2026-25727`), a denial-of-service when parsing RFC 2822 timestamps.
 - **Dependency gate.** `cargo deny check` now runs in CI and release verification. New advisories, unreviewed licenses, wildcard dependencies, and unknown sources fail the build unless `deny.toml` records an exception with an expiry date.
+
+### Contributors
+
+- @emma31-dev
+- @GeekyKartikey
+- @myhubstat
 
 ## [0.3.2](https://crates.io/crates/bdk_turso/0.3.2) - 2026-11-16
 
