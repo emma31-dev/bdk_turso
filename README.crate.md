@@ -34,6 +34,7 @@
 - [Remote Turso](#remote-turso)
 - [PSBT persistence](#psbt-persistence)
 - [Persistence conflict behavior](#persistence-conflict-behavior)
+  - [Network immutability](#network-immutability)
 - [Wiping stored data](#wiping-stored-data)
 - [Benchmarks](#benchmarks)
 - [Examples](#examples)
@@ -51,13 +52,20 @@
 
 ### Project status
 
-`bdk_turso` is early-stage and experimental. It currently implements async wallet persistence, and its API may change. `bdk_turso` was built in response to a request for Turso support in bdk_wallet.
+`bdk_turso` is early-stage and experimental:
+
+- implements async and blocking wallet persistence;
+- stores PSBTs behind the `psbt` feature;
+- supports local and Turso Cloud-backed stores;
+- provides migration and atomic wipe operations.
+
+Its API may change. The project was built in response to a request for Turso support in `bdk_wallet`.
 
 ### Why Turso?
 
 #### Native async persistence
 
-Turso's async-first design allows `bdk_turso` to implement `AsyncWalletPersister` natively rather than wrapping blocking database operations in `spawn_blocking`. Turso is designed to support concurrent write scaling. Connections wait up to five seconds for a contended write lock before returning an error, matching the default used by SQLite drivers. Reproducible comparisons with `bdk_sqlite` and `bdk_redb` are published in [BENCHMARK.md](https://github.com/emma31-dev/bdk_turso/blob/main/BENCHMARK.md); results are workload- and machine-dependent and do not imply that one backend is best for every use case.
+Turso's async-first design allows `bdk_turso` to implement `AsyncWalletPersister` natively rather than wrapping blocking database operations in `spawn_blocking`. Turso is designed to support concurrent write scaling. Connections wait up to five seconds by default for a contended write lock; `Options::with_busy_timeout` can change that value. Reproducible comparisons with `bdk_sqlite` and `bdk_redb` are published in [BENCHMARK.md](https://github.com/emma31-dev/bdk_turso/blob/main/BENCHMARK.md); results are workload- and machine-dependent and do not imply that one backend is best for every use case.
 
 #### SQLite compatibility
 
@@ -245,9 +253,24 @@ With the `remote` feature, `Options` also configures the local sync cache. These
 
 ## Remote Turso
 
-Enable the `remote` feature to connect to Turso Cloud through Turso's local sync engine. The store keeps a local cache at the supplied path, pulls remote changes before reads, and pushes committed writes. An upload can fail after the local commit; the cache retains the change and the persistence operation returns `Error::RemotePush`. Call `store.push().await` to retry uploading pending changes without reapplying the changeset; a failure from this call is also reported as `Error::RemotePush`. The cache is not encrypted by Turso Cloud encryption; configure `Options::with_remote_encryption` for Turso Cloud database encryption and protect the local cache separately.
+Enable the `remote` feature to connect to Turso Cloud through Turso's local sync engine:
 
-The cache lifecycle is explicit. `pull()` refreshes the cache and reports whether remote changes were applied, while `push()` uploads local changes; neither does the other. `checkpoint()` folds and reclaims the cache WAL after large changesets, and `flush_cache()` performs `push()` followed by `checkpoint()` so the cache is fully uploaded and compacted. `cache_stats()` returns a crate-owned `CacheStats` with WAL sizes, last pull and push times, the last applied revision, sync network bytes, and change-data-capture operations. `cache_path()` returns the cache file path. For local stores, `pull()` returns `Ok(false)`, `checkpoint()` and `flush_cache()` are no-ops, and `cache_stats()` and `cache_path()` return `None`.
+- the store keeps a local cache at the supplied path;
+- reads pull remote changes before accessing the cache;
+- committed writes are pushed to Turso Cloud;
+- a failed upload leaves the local commit in the cache and returns `Error::RemotePush`;
+- call `store.push().await` to retry pending uploads without reapplying the changeset.
+
+The cache lifecycle is explicit:
+
+| Method | Behavior | Local-store result |
+| --- | --- | --- |
+| `pull()` | Refreshes the cache and reports whether remote changes were applied | `Ok(false)` |
+| `push()` | Uploads pending local changes; does not pull | No-op, `Ok(())` |
+| `checkpoint()` | Folds and reclaims the cache WAL | No-op, `Ok(())` |
+| `flush_cache()` | Calls `push()` and then `checkpoint()` | No-op, `Ok(())` |
+| `cache_stats()` | Returns WAL, revision, byte, timing, and change-data-capture statistics | `Ok(None)` |
+| `cache_path()` | Returns the supplied local cache path | `None` |
 
 ```rust,ignore
 use bdk_turso::Store;
@@ -266,15 +289,30 @@ store.flush_cache().await?;
 let stats = store.cache_stats().await?;
 ```
 
-Local at-rest encryption, MVCC passive checkpointing, and `TransactionBehavior::Concurrent` are not supported by Turso's remote sync builder and return an error if requested. The ignored sync integration test can target a disposable Turso Cloud database or a local Turso sync server. Set `BDK_TURSO_REMOTE_URL` and `BDK_TURSO_AUTH_TOKEN` to the endpoint and token accepted by that server, then run `cargo test --features remote --test persistence remote_store_syncs_changesets_between_local_caches -- --ignored`.
+Remote sync restrictions:
+
+- local at-rest encryption is rejected;
+- `TransactionBehavior::Concurrent` is rejected;
+- Turso Cloud encryption may be configured with `Options::with_remote_encryption`;
+- the local cache is not encrypted by Turso Cloud encryption and must be protected separately.
+
+The ignored sync integration test can target a disposable Turso Cloud database or a local Turso sync server. Set `BDK_TURSO_REMOTE_URL` and `BDK_TURSO_AUTH_TOKEN`, then run `cargo test --features remote --test persistence remote_store_syncs_changesets_between_local_caches -- --ignored`.
 
 ## PSBT persistence
 
 Enable the `psbt` feature to store partially signed transactions. It provides `Store::write_psbt` and `Store::read_psbt` and is independent of the `wallet` feature; `Store::migrate()` creates the `psbt` table only when the feature is enabled.
 
-A PSBT is keyed by the txid of its unsigned transaction, and the complete PSBT is serialized, including signing metadata. Writing another PSBT for the same unsigned transaction replaces the stored one and returns that txid. `Store::read_psbt` returns `Ok(None)` when nothing is stored for the txid.
+- A PSBT is keyed by the txid of its unsigned transaction.
+- `write_psbt()` replaces an existing PSBT for the same txid and returns that txid.
+- `read_psbt()` returns `Ok(None)` when no PSBT is stored for the txid.
+- The complete PSBT is serialized, including signing metadata.
+- PSBT persistence requires local at-rest encryption because PSBTs can contain partial signatures.
 
-PSBTs can contain partial signatures, so persistence fails closed on unencrypted databases. Both methods return `Error::PsbtRequiresEncryption` unless the store was opened with `Options::with_encryption`. Stores created without encryption, stores wrapped with `Store::from_database` (whose opening options are unknown), and remote stores (whose local cache is not encrypted) are rejected.
+Without encryption, `write_psbt()` and `read_psbt()` return `Error::PsbtRequiresEncryption`. This rejects:
+
+- stores opened without `Options::with_encryption`;
+- stores wrapped with `Store::from_database`, whose opening options are unknown;
+- remote stores, whose local cache is not encrypted.
 
 ```rust,ignore
 use bdk_turso::Store;
@@ -288,15 +326,55 @@ This lets an unsigned PSBT survive a restart, be signed later, and be written ba
 
 ## Persistence conflict behavior
 
-`bdk_turso` uses last-write-wins behavior for keyed persistence writes: when an incoming write targets an existing key, its value replaces the stored value rather than being ignored. This applies to component and wallet changeset writes, including a replacement block hash at the same height, and to PSBT writes. Explicit deletion entries remove their rows. This is storage-level behavior, not semantic validation of which value is newer or correct; ordering between independent remote clients follows Turso's sync behavior.
+### Keyed writes
+
+Keyed persistence writes use last-write-wins storage behavior:
+
+- an incoming value replaces an existing value for the same key;
+- this applies to component and wallet changesets, including block hashes and PSBTs;
+- it does not validate which independently produced value is semantically newer.
+
+Ordering between independent remote clients follows Turso's sync behavior.
+
+### Deletions
+
+Explicit deletion entries remove their rows. Deletions are persisted separately from replacement values and follow the same remote sync behavior.
+
+### Network immutability
+
+A persisted wallet network cannot be changed:
+
+- `write_network` rejects a different network with `Error::NetworkMismatch`;
+- network-bearing `write_changeset` calls reject a mismatch before commit;
+- `migrate_to` rejects a source/destination network mismatch;
+- writing or copying the same network remains idempotent.
+
+The mismatch error includes the stored and attempted networks, and leaves the database unchanged.
 
 ## Wiping stored data
 
-`Store::wipe()` deletes every row that `bdk_turso` manages without dropping the schema or closing the connection. It clears `block`, `tx`, `txout`, `anchor`, the wallet tables, and `psbt` when those tables exist, including feature-gated tables created by an earlier build with more features enabled. Wiping a store that has not been migrated is a no-op.
+`Store::wipe()` deletes every row that `bdk_turso` manages without dropping the schema or closing the connection.
 
-All deletes run in one transaction, so the previous data remains if the wipe fails before it commits. The schema, indexes, options, and encryption settings are kept, and the store can be used immediately afterwards. On a remote store, `wipe()` pulls first, clears the local cache, then pushes the deletion to Turso Cloud; if the upload fails it returns `Error::RemotePush`, and `Store::push()` retries it.
+**What is cleared**
 
-`wipe()` is a logical delete, not a secure erase. SQLite and Turso may retain old bytes in WAL files, free pages, filesystem snapshots, or SSD wear-leveling. Destroy the encryption key or securely erase the database files if cryptographic erasure is required.
+- core tables: `block`, `tx`, `txout`, `anchor`, and `network`;
+- wallet tables and PSBT tables when their tables exist;
+- feature-gated tables created by an earlier build with more features enabled.
+
+**Failure and remote behavior**
+
+- all deletes run in one transaction;
+- a failure before commit leaves the previous data intact;
+- wiping an unmigrated store is a no-op;
+- a remote store pulls before wiping, commits locally, then pushes the deletion;
+- an upload failure returns `Error::RemotePush`; `Store::push()` retries it.
+
+**Not a secure erase**
+
+- the schema, indexes, options, and encryption settings remain;
+- the store can be used immediately after a successful wipe;
+- SQLite and Turso may retain old bytes in WAL files, free pages, snapshots, or SSD wear-leveling;
+- destroy the encryption key or securely erase the database files for cryptographic erasure.
 
 ```rust,ignore
 store.wipe().await?;
@@ -316,13 +394,19 @@ Detailed results, environment details, methodology, and limitations are in [BENC
 
 ## Examples
 
-Both examples read `examples/config.toml`. Copy the committed template and edit the local copy:
+Both examples read `examples/config.toml`:
 
 ```sh
 cp examples/example.toml examples/config.toml
 ```
 
-`examples/config.toml` is ignored by git, so credentials stay out of the repository. Set the database path, network, Bitcoin Core RPC URL and credentials, external and internal descriptors, and optionally a recipient address. Add `encryption_hexkey` (64 hexadecimal characters) to open the database with local at-rest encryption; it is required by the transaction example because PSBT persistence is rejected on unencrypted databases. The template ships regtest-only sample keys; replace them before using another network. A database created without encryption cannot later be opened with a key. If the file is missing or invalid, the examples stop with an error explaining how to create it and which value is wrong.
+- `examples/config.toml` is ignored by git, so credentials stay out of the repository.
+- Required keys: database path, network, Bitcoin Core RPC URL and credentials, external descriptor, and internal descriptor.
+- Optional key: `recipient_address`.
+- `encryption_hexkey` is a 64-character hexadecimal key for local at-rest encryption.
+- PSBT persistence requires `encryption_hexkey`; the template ships regtest-only sample keys and should be replaced for another network.
+- A database created without encryption cannot later be opened with a key.
+- A missing or invalid file stops the example with an error identifying the missing or invalid value.
 
 - `cargo run --example wallet` loads the config, creates or loads the wallet, reveals a receive address, and syncs with a local Bitcoin Core regtest node.
 - `cargo run --features psbt --example transaction` syncs a regtest wallet, stores and reloads an unsigned PSBT, confirms it round-trips, signs it, broadcasts it, and persists the resulting wallet changeset. It requires `encryption_hexkey`. `recipient_address` is optional until this example reaches the send step; if the wallet has no spendable funds, it prints a receive address — fund it, mine 101 blocks, then rerun.
