@@ -804,11 +804,13 @@ impl Store {
     ///
     /// **Behavior**
     ///
-    /// Every table created by [`Store::migrate`] is cleared when it exists: `block`, `tx`,
-    /// `txout`, `anchor`, `keychain`, `keychain_last_revealed`, `keychain_script_pubkey`,
-    /// `network`, `locked_outpoint`, and `psbt`. Features are discovered from the database, so a
-    /// table created by an earlier build with the `wallet` or `psbt` feature enabled is cleared
-    /// even when the current build does not create it.
+    /// - Core tables: `block`, `tx`, `txout`, `anchor`, and `network`.
+    /// - Wallet tables: `keychain`, `keychain_last_revealed`, `keychain_script_pubkey`, and
+    ///   `locked_outpoint`.
+    /// - PSBT table: `psbt`.
+    ///
+    /// Tables are discovered from the database, so wallet or PSBT tables created by an earlier
+    /// build are cleared even when the current build does not enable those features.
     ///
     /// **Errors**
     ///
