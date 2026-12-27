@@ -1,6 +1,4 @@
-use super::{CacheStats, Store, StoreDatabase};
-#[cfg(feature = "remote")]
-use super::{Options, TransactionBehavior};
+use super::{CacheStats, Options, Store, StoreDatabase, TransactionBehavior};
 use crate::Error;
 
 impl Store {
@@ -29,7 +27,6 @@ impl Store {
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "remote")]
     pub async fn new_remote(
         local_path: &str,
         remote_url: &str,
@@ -43,7 +40,6 @@ impl Store {
     /// Local at-rest encryption is unsupported in sync mode and returns an error. Use
     /// [`Options::with_remote_encryption`] for Turso Cloud encryption; this does not encrypt the
     /// local cache. Multi-process WAL is enabled for the local sync cache.
-    #[cfg(feature = "remote")]
     pub async fn new_remote_with_options(
         local_path: &str,
         remote_url: &str,

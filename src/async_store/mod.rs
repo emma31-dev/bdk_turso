@@ -13,7 +13,7 @@ mod core;
 mod options;
 #[cfg(feature = "psbt")]
 mod psbt;
-// These lifecycle methods also define no-op results for local stores.
+#[cfg(feature = "remote")]
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -40,6 +40,7 @@ const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Store {
     pub(crate) database: StoreDatabase,
     pub(in crate::async_store) options: Option<Options>,
+    #[cfg(feature = "remote")]
     pub(in crate::async_store) cache_path: Option<String>,
 }
 

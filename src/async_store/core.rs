@@ -119,6 +119,7 @@ impl Store {
         Ok(Self {
             database: StoreDatabase::Local(database),
             options: Some(options),
+            #[cfg(feature = "remote")]
             cache_path: None,
         })
     }
@@ -132,6 +133,7 @@ impl Store {
         Self {
             database: StoreDatabase::Local(database),
             options: None,
+            #[cfg(feature = "remote")]
             cache_path: None,
         }
     }
@@ -143,6 +145,39 @@ impl Store {
     /// be inferred.
     pub fn options(&self) -> Option<&Options> {
         self.options.as_ref()
+    }
+}
+
+#[cfg(not(feature = "remote"))]
+impl Store {
+    /// Do nothing for local stores; remote stores upload pending changes with this method.
+    pub async fn push(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Return `false` for local stores; remote stores pull pending changes.
+    pub async fn pull(&self) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Do nothing for local stores; remote stores checkpoint their sync cache.
+    pub async fn checkpoint(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Do nothing for local stores; remote stores upload and compact their sync cache.
+    pub async fn flush_cache(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Return `None` for local stores, which have no remote sync cache.
+    pub async fn cache_stats(&self) -> Result<Option<super::CacheStats>, Error> {
+        Ok(None)
+    }
+
+    /// Return `None` for local stores, which have no remote sync cache.
+    pub fn cache_path(&self) -> Option<&str> {
+        None
     }
 }
 
