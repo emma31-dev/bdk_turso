@@ -130,12 +130,12 @@ impl Options {
     /// earlier value, so the four behaviors are mutually exclusive rather than composable. Calling
     /// this method more than once is allowed and the last call wins.
     ///
-    /// - [`TransactionBehavior::Deferred`] (the default) starts the transaction on first access.
-    /// - [`TransactionBehavior::Immediate`] acquires the write lock at `BEGIN`.
-    /// - [`TransactionBehavior::Exclusive`] prevents other connections from reading while the
-    ///   transaction is open.
-    /// - [`TransactionBehavior::Concurrent`] allows parallel writers with conflicts detected at
-    ///   commit.
+    /// | Behavior | Effect |
+    /// | --- | --- |
+    /// | [`TransactionBehavior::Deferred`] | Starts on first access (default). |
+    /// | [`TransactionBehavior::Immediate`] | Acquires the write lock at `BEGIN`. |
+    /// | [`TransactionBehavior::Exclusive`] | Prevents other connections from reading until commit. |
+    /// | [`TransactionBehavior::Concurrent`] | Allows parallel writers and detects conflicts at commit. |
     ///
     /// Selecting `Concurrent` switches a local database to MVCC journal mode when the store is
     /// opened and enables Turso's MVCC passive-checkpoint behavior. Turso rejects DDL inside
@@ -516,11 +516,10 @@ impl Store {
     ///
     /// This constructor requires the `remote` feature. `local_path` is the on-device cache file,
     /// while `remote_url` and `auth_token` are supplied by the caller. Reads pull remote changes
-    /// before accessing the cache. If an upload fails after a local commit, the write returns
-    /// [`Error::RemotePush`] and the change stays in the cache. Call [`Store::push`] to retry
-    /// the upload without reapplying the changeset.
-    ///
-    /// Use a disposable remote database for integration testing.
+    /// before accessing the cache, and committed writes are pushed to Turso Cloud. If a push fails
+    /// after a local commit, the cache retains the write and the method returns
+    /// [`Error::RemotePush`]. Call [`Store::push`] to retry the pending upload without reapplying
+    /// the changeset. Use a disposable remote database for integration testing.
     ///
     /// # Examples
     ///
@@ -801,17 +800,27 @@ impl Store {
 
     /// Delete all rows from the tables managed by this crate.
     ///
-    /// Every table created by [`Store::migrate`] is cleared when it exists: `block`, `tx`,
-    /// `txout`, `anchor`, `keychain`, `keychain_last_revealed`, `keychain_script_pubkey`,
-    /// `network`, `locked_outpoint`, and `psbt`. Features are discovered from the database, so a
-    /// table created by an earlier build with the `wallet` or `psbt` feature enabled is cleared
-    /// even when the current build does not create it.
+    /// **At a glance:** Clear managed application data atomically while preserving the schema and connection.
+    ///
+    /// **Behavior**
+    ///
+    /// - Core tables: `block`, `tx`, `txout`, `anchor`, and `network`.
+    /// - Wallet tables: `keychain`, `keychain_last_revealed`, `keychain_script_pubkey`, and
+    ///   `locked_outpoint`.
+    /// - PSBT table: `psbt`.
+    ///
+    /// Tables are discovered from the database, so wallet or PSBT tables created by an earlier
+    /// build are cleared even when the current build does not enable those features.
+    ///
+    /// **Errors**
     ///
     /// All deletes run in one transaction. A failure before the commit leaves the previous data
-    /// intact. The schema, indexes, connection, and options are unchanged, so the store can be
-    /// used immediately after a successful wipe. Wiping a store that has not been migrated is a
-    /// no-op.
+    /// intact. On a remote store, an upload failure returns [`Error::RemotePush`].
     ///
+    /// **Notes**
+    ///
+    /// The schema, indexes, connection, and options are unchanged, so the store can be used
+    /// immediately after a successful wipe. Wiping a store that has not been migrated is a no-op.
     /// This is a logical wipe, not a secure erase. SQLite and Turso may retain old bytes in WAL
     /// files, free pages, filesystem snapshots, or SSD wear-leveling. Destroy the encryption key
     /// or securely erase the database files when cryptographic erasure is required.
@@ -837,18 +846,28 @@ impl Store {
     /// Copy tables, indexes, and rows present in this store to `destination` without running schema
     /// migrations.
     ///
+    /// **At a glance:** Merge compatible table rows into a destination atomically.
+    ///
+    /// **Behavior**
+    ///
     /// Existing tables must have compatible column definitions. Source rows replace destination
     /// rows on key conflicts, while destination-only rows and tables remain. Indexes are copied
     /// after rows are transferred; an index that already exists in the destination must have the
     /// same definition. The destination is expected to be empty, though merging into an existing
-    /// store is supported. A migration is rejected if both stores have different persisted wallet
-    /// networks. The transfer is atomic on the destination; the source is unchanged.
+    /// store is supported. The transfer is atomic on the destination; the source is unchanged.
     /// Feature-gated tables are discovered from the database itself, so this also works when the
     /// stores were opened with different features or wrapped with [`Store::from_database`].
     /// Internal SQLite and Turso tables are not copied. Both the source and destination are read
     /// through their own transactions, and remote stores pull before access. The destination is
     /// pushed after the local transaction commits; a failed remote push may leave the destination's
     /// local cache updated.
+    ///
+    /// **Errors**
+    ///
+    /// A network mismatch returns [`Error::NetworkMismatch`] and leaves the destination unchanged.
+    /// Incompatible tables or indexes return their corresponding [`Error`] variant.
+    ///
+    /// **Notes**
     ///
     /// Both connections use a transaction behavior that supports DDL. The source is read-only and
     /// uses `Deferred`; the destination uses `Immediate` so the network check and the copied rows
